@@ -1,4 +1,5 @@
 from fastapi import FastAPI, UploadFile, Form, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +11,7 @@ import io
 import re
 import json
 from datetime import datetime
+from itertools import islice
 from typing import Optional, List
 from pydantic import BaseModel
 
@@ -18,11 +20,18 @@ from exam_generation import generate_questions, join_pages
 from homework import router as homework_router
 from platform_assistant import router as platform_assistant_router
 from ai_writing import router as ai_writing_router
+from safe_files import MAX_PDF_PAGES, UnsafeFileError, check_office_zip
+
+CHAT_CALL_TIMEOUT = 150
+STT_CALL_TIMEOUT = 60
+EXAM_CALL_TIMEOUT = 240
 
 # إعداد العميل لـ DeepSeek
 client = OpenAI(
     api_key=os.environ.get('DEEPSEEK_API_KEY'),
-    base_url="https://api.deepseek.com"
+    base_url="https://api.deepseek.com",
+    timeout=CHAT_CALL_TIMEOUT,
+    max_retries=1,
 )
 
 # Speech-to-text (OpenAI-compatible /audio/transcriptions). DeepSeek has no STT, so a
@@ -30,11 +39,16 @@ client = OpenAI(
 STT_API_KEY = os.environ.get('STT_API_KEY')
 STT_BASE_URL = os.environ.get('STT_BASE_URL', 'https://api.groq.com/openai/v1')
 STT_MODEL = os.environ.get('STT_MODEL', 'whisper-large-v3-turbo')
-stt_client = OpenAI(api_key=STT_API_KEY, base_url=STT_BASE_URL) if STT_API_KEY else None
+stt_client = OpenAI(api_key=STT_API_KEY, base_url=STT_BASE_URL, timeout=STT_CALL_TIMEOUT, max_retries=1) if STT_API_KEY else None
 
 # Exam generation has its own key and endpoint; homework grading lives in homework.py with its own API.
 EXAM_API_KEY = os.environ.get('EXAM_API_KEY') or os.environ.get('DEEPSEEK_API_KEY')
-exam_client = OpenAI(api_key=EXAM_API_KEY, base_url=os.environ.get('EXAM_BASE_URL', 'https://api.deepseek.com')) if EXAM_API_KEY else None
+exam_client = OpenAI(
+    api_key=EXAM_API_KEY,
+    base_url=os.environ.get('EXAM_BASE_URL', 'https://api.deepseek.com'),
+    timeout=EXAM_CALL_TIMEOUT,
+    max_retries=1,
+) if EXAM_API_KEY else None
 
 
 app = FastAPI()
@@ -90,6 +104,14 @@ def _detect_upload_kind(data: bytes, filename: str, content_type: str) -> Option
     return None
 
 
+def _extract_upload_text(contents: bytes, kind: str) -> str:
+    if kind == "pdf":
+        pdf_reader = PyPDF2.PdfReader(io.BytesIO(contents))
+        return join_pages([page.extract_text() or "" for page in islice(pdf_reader.pages, MAX_PDF_PAGES)])
+    check_office_zip(contents)
+    return docx2txt.process(io.BytesIO(contents)) or ""
+
+
 @app.post("/generate-exam")
 async def generate_exam(
     request: Request,
@@ -115,13 +137,12 @@ async def generate_exam(
         if kind is None:
             raise HTTPException(status_code=400, detail="نوع الملف غير مدعوم. يرجى رفع ملف PDF أو Word (.docx).")
         try:
-            if kind == "pdf":
-                pdf_reader = PyPDF2.PdfReader(io.BytesIO(contents))
-                source_text = join_pages([page.extract_text() or "" for page in pdf_reader.pages])
-            else:
-                source_text = docx2txt.process(io.BytesIO(contents)) or ""
+            source_text = await run_in_threadpool(_extract_upload_text, contents, kind)
+        except UnsafeFileError as e:
+            raise HTTPException(status_code=400, detail=e.code)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Error reading file: {str(e)}")
+            print(f"[generate-exam] file not readable: {e!r}", flush=True)
+            raise HTTPException(status_code=400, detail="FILE_NOT_READABLE")
 
         if not source_text.strip() and not (text_content and text_content.strip()):
             raise HTTPException(
@@ -139,9 +160,11 @@ async def generate_exam(
         raise HTTPException(status_code=503, detail="EXAM_AI_NOT_CONFIGURED")
 
     try:
-        result = generate_questions(exam_client, DEEPSEEK_MODEL, source_text, notes, question_count, language, level)
+        result = await run_in_threadpool(
+            generate_questions, exam_client, DEEPSEEK_MODEL, source_text, notes, question_count, language, level)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Mapping Error: {str(e)}")
+        print(f"[generate-exam] failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="EXAM_GENERATION_FAILED")
 
     return {
         "id": 0,
@@ -193,7 +216,7 @@ CHATBOT_SYSTEM_PROMPT = (
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest):
+def chat(req: ChatRequest):
     if not req.question or not req.question.strip():
         raise HTTPException(status_code=400, detail="السؤال فارغ.")
 
@@ -228,7 +251,8 @@ async def chat(req: ChatRequest):
         answer = response.choices[0].message.content.strip()
         return {"answer": answer}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Chat Error: {str(e)}")
+        print(f"[chat] failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="CHAT_FAILED")
 
 
 # ----------------------------------------------------------------------
@@ -310,7 +334,8 @@ def crm_insights(req: CrmInsightsRequest):
         )
         return {"answer": response.choices[0].message.content.strip()}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"CRM Insights Error: {str(e)}")
+        print(f"[crm-insights] failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="CRM_INSIGHTS_FAILED")
 
 
 # ----------------------------------------------------------------------
@@ -380,7 +405,8 @@ def _transcribe_audio(upload: UploadFile, language: str) -> str:
     try:
         result = stt_client.audio.transcriptions.create(**kwargs)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"STT Error: {str(e)}")
+        print(f"[voice-student] transcription failed: {e!r}", flush=True)
+        raise HTTPException(status_code=502, detail="STT_FAILED")
     return (getattr(result, "text", None) or "").strip()
 
 
@@ -416,7 +442,7 @@ def _normalize_student_fields(raw_fields) -> dict:
 
 
 @app.post("/voice-student")
-async def voice_student(
+def voice_student(
     audio: Optional[UploadFile] = None,
     transcript: Optional[str] = Form(None),
     language: str = Form("auto"),
@@ -451,7 +477,8 @@ async def voice_student(
         )
         ai_data = json.loads(response.choices[0].message.content.strip())
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Voice Student Error: {str(e)}")
+        print(f"[voice-student] failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="VOICE_STUDENT_FAILED")
 
     fields = _normalize_student_fields(ai_data.get("fields"))
     missing = [key for key in STUDENT_FIELD_KEYS if not fields.get(key)]

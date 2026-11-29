@@ -9,6 +9,8 @@ import io
 import zipfile
 from typing import Optional
 
+from safe_files import check_office_zip
+
 MAX_REPORT_CHARS = 14000
 MAX_SHEETS = 6
 MAX_CELLS_PER_SHEET = 400
@@ -36,6 +38,9 @@ def office_kind(data: bytes) -> Optional[str]:
 
 def describe_office(data: bytes) -> str:
     kind = office_kind(data)
+    if kind is None:
+        return ""
+    check_office_zip(data)
     try:
         if kind == "docx":
             report = _describe_docx(data)
@@ -233,12 +238,20 @@ def _chart_label(chart) -> str:
     return label + (f" titled {_quote(title, 80)}" if title.strip() else "")
 
 
+def _saved_results(sheet, max_row: int, max_col: int) -> dict:
+    rows = sheet.iter_rows(min_row=1, max_row=max_row, min_col=1, max_col=max_col, values_only=True)
+    return {(r, c): value
+            for r, row in enumerate(rows, start=1)
+            for c, value in enumerate(row, start=1)
+            if value is not None}
+
+
 def _describe_xlsx(data: bytes) -> str:
     import openpyxl
     from openpyxl.utils import get_column_letter
 
     formulas = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
-    values = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+    values = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
     lines = ["[Excel workbook inspection: what is really in the file. '=...' is a formula typed in the cell, "
              "'-> v' is its saved result; a number without '=' was typed by hand. {..} = cell formatting]"]
     lines.append(f"Sheets: {', '.join(formulas.sheetnames)}")
@@ -246,7 +259,9 @@ def _describe_xlsx(data: bytes) -> str:
         kinds = ", ".join(_chart_label(c) for c in getattr(chartsheet, "_charts", []))
         lines.append(f"Chart sheet {_quote(chartsheet.title, 60)} (a chart on its own sheet)" + (f": {kinds}" if kinds else ""))
     for ws in formulas.worksheets[:MAX_SHEETS]:
-        wv = values[ws.title]
+        max_row = min(ws.max_row, MAX_ROWS_SCANNED)
+        max_col = min(ws.max_column, MAX_COLS_SCANNED)
+        saved = None
         lines.append(f"Sheet {_quote(ws.title, 60)}: used range {ws.dimensions}")
         centered = [side for side, on in (("horizontally", ws.print_options.horizontalCentered),
                                           ("vertically", ws.print_options.verticalCentered)) if on]
@@ -277,14 +292,16 @@ def _describe_xlsx(data: bytes) -> str:
             lines.append(f"  pictures: {len(ws._images)}")
 
         shown = 0
-        for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, MAX_ROWS_SCANNED), max_col=min(ws.max_column, MAX_COLS_SCANNED)):
+        for row in ws.iter_rows(min_row=1, max_row=max_row, max_col=max_col):
             for cell in row:
                 if cell.value is None:
                     continue
                 ref = f"{get_column_letter(cell.column)}{cell.row}"
                 raw = cell.value
                 if isinstance(raw, str) and raw.startswith("="):
-                    result = wv[ref].value
+                    if saved is None:
+                        saved = _saved_results(values[ws.title], max_row, max_col)
+                    result = saved.get((cell.row, cell.column))
                     text = f"{raw}" + (f" -> {result}" if result is not None else " -> (no saved result)")
                 else:
                     text = _quote(raw, 80) if isinstance(raw, str) else str(raw)

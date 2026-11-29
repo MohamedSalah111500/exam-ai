@@ -14,19 +14,20 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import List, Optional
 from urllib.parse import urlparse
 
 import docx2txt
 import PyPDF2
 import pymupdf
-import requests
 from fastapi import APIRouter, HTTPException
 from openai import OpenAI
 from pydantic import BaseModel
 
 from config import DEEPSEEK_MODEL
 from office_reader import describe_office, office_kind
+from safe_files import MAX_PDF_PAGES, UnsafeFileError, check_office_zip, download, page_render_dpi
 
 router = APIRouter()
 
@@ -83,6 +84,15 @@ MAX_GRADED_IMAGES = 6
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
+def _log_skipped_file(error: Exception) -> None:
+    print(f"[homework] file skipped: {type(error).__name__} {getattr(error, 'code', '')}", flush=True)
+
+
+def _render_page(page, jpg_quality: int) -> str:
+    pix = page.get_pixmap(dpi=page_render_dpi(page, PDF_PAGE_DPI), annots=True)
+    return "data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpeg", jpg_quality=jpg_quality)).decode("ascii")
+
+
 def _url_ext(url: str) -> str:
     return os.path.splitext(urlparse(url).path.lower())[1]
 
@@ -90,17 +100,16 @@ def _url_ext(url: str) -> str:
 def _image_data_url(url: str) -> Optional[str]:
     """Download a student image and inline it as a data URL, so the model never has to reach PlatX storage."""
     try:
-        resp = requests.get(url, timeout=20)
-        resp.raise_for_status()
-        data = resp.content
-        if not data or len(data) > MAX_IMAGE_BYTES:
+        data, content_type = download(url, timeout=20, max_bytes=MAX_IMAGE_BYTES)
+        if not data:
             return None
-        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        ctype = content_type.split(";")[0].strip().lower()
         mime = ctype if ctype in IMAGE_MIME_BY_EXT.values() else IMAGE_MIME_BY_EXT.get(_url_ext(url))
         if not mime:
             return None
         return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-    except Exception:
+    except Exception as e:
+        _log_skipped_file(e)
         return None
 
 
@@ -121,19 +130,18 @@ def _read_document(url: str, max_page_images: int = 0):
     marks added on top of the printed sheet reach the vision model; text extraction alone misses them.
     """
     try:
-        resp = requests.get(url, timeout=20)
-        resp.raise_for_status()
-        data = resp.content
-    except Exception:
+        data, content_type = download(url, timeout=20)
+    except Exception as e:
+        _log_skipped_file(e)
         return "", []
 
-    ctype = (resp.headers.get("Content-Type") or "").lower()
+    ctype = content_type.lower()
     ext = _url_ext(url)
     if data[:4] == b"%PDF" or ext == ".pdf" or "pdf" in ctype:
         text = ""
         try:
             reader = PyPDF2.PdfReader(io.BytesIO(data))
-            text = "".join(page.extract_text() or "" for page in reader.pages)
+            text = "".join(page.extract_text() or "" for page in islice(reader.pages, MAX_PDF_PAGES))
         except Exception:
             pass
         images = []
@@ -143,8 +151,7 @@ def _read_document(url: str, max_page_images: int = 0):
                     for page in doc:
                         if len(images) >= max_page_images:
                             break
-                        pix = page.get_pixmap(dpi=PDF_PAGE_DPI, annots=True)
-                        images.append("data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpeg", jpg_quality=85)).decode("ascii"))
+                        images.append(_render_page(page, 85))
             except Exception:
                 images = []
         return text, images
@@ -154,6 +161,11 @@ def _read_document(url: str, max_page_images: int = 0):
 
 
 def _office_text(data: bytes) -> str:
+    try:
+        check_office_zip(data)
+    except UnsafeFileError as e:
+        _log_skipped_file(e)
+        return ""
     report = describe_office(data)
     if report or office_kind(data) != "docx":
         return report
@@ -223,7 +235,8 @@ def grade_homework(req: GradeHomeworkRequest):
 
         return _parse_grade(response.choices[0].message.content.strip(), req.total_score)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Grading Error: {str(e)}")
+        print(f"[homework] grading failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="GRADING_FAILED")
 
 
 class HomeworkOption(BaseModel):
@@ -432,23 +445,21 @@ def _student_pages(url: str, limit: int):
         return [{"image": d, "text": ""}], ""
 
     try:
-        resp = requests.get(url, timeout=30)
-        resp.raise_for_status()
-        data = resp.content
-    except Exception:
+        data, content_type = download(url, timeout=30)
+    except Exception as e:
+        _log_skipped_file(e)
         return [{"image": None, "text": ""}], ""
 
-    ctype = (resp.headers.get("Content-Type") or "").lower()
+    ctype = content_type.lower()
     if data[:4] == b"%PDF" or _url_ext(url) == ".pdf" or "pdf" in ctype:
         pages = []
         try:
             with pymupdf.open(stream=data, filetype="pdf") as doc:
-                for page in doc:
+                for page in islice(doc, MAX_PDF_PAGES):
                     text = (page.get_text() or "").strip()[:MAX_PAGE_TEXT]
                     image = None
                     if len(pages) < limit:
-                        pix = page.get_pixmap(dpi=PDF_PAGE_DPI, annots=True)
-                        image = "data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpeg", jpg_quality=80)).decode("ascii")
+                        image = _render_page(page, 80)
                     pages.append({"image": image, "text": text})
         except Exception:
             return [{"image": None, "text": ""}], ""
@@ -456,7 +467,7 @@ def _student_pages(url: str, limit: int):
     if office_kind(data):
         text = _office_text(data)
         return ([], text) if text.strip() else ([{"image": None, "text": ""}], "")
-    mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    mime = content_type.split(";")[0].strip().lower()
     if mime in IMAGE_MIME_BY_EXT.values() and limit > 0 and len(data) <= MAX_IMAGE_BYTES:
         return [{"image": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", "text": ""}], ""
     return [{"image": None, "text": ""}], ""
@@ -789,4 +800,5 @@ def grade_homework_v2(req: GradeHomeworkV2Request):
             return _grade_questions(req, sheet, question_pages, documents, skipped, unreadable)
         return _grade_upload_only(req, sheet, question_pages, documents, skipped, unreadable)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Grading Error: {str(e)}")
+        print(f"[homework] grading failed: {e!r}", flush=True)
+        raise HTTPException(status_code=500, detail="GRADING_FAILED")

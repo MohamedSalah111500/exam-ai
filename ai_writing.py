@@ -11,8 +11,15 @@ from config import DEEPSEEK_MODEL
 
 router = APIRouter()
 
+CALL_TIMEOUT_SECONDS = 60
+
 _API_KEY = os.environ.get('WRITING_API_KEY') or os.environ.get('DEEPSEEK_API_KEY')
-_client = OpenAI(api_key=_API_KEY, base_url=os.environ.get('WRITING_BASE_URL', 'https://api.deepseek.com')) if _API_KEY else None
+_client = OpenAI(
+    api_key=_API_KEY,
+    base_url=os.environ.get('WRITING_BASE_URL', 'https://api.deepseek.com'),
+    timeout=CALL_TIMEOUT_SECONDS,
+    max_retries=1,
+) if _API_KEY else None
 _SERVICE_KEY = os.environ.get('AI_SERVICE_KEY')
 
 MAX_TEXT_CHARS = 3000

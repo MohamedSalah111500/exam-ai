@@ -11,8 +11,15 @@ from config import DEEPSEEK_MODEL
 
 router = APIRouter()
 
+CALL_TIMEOUT_SECONDS = 60
+
 _API_KEY = os.environ.get('ASSISTANT_API_KEY') or os.environ.get('DEEPSEEK_API_KEY')
-_client = OpenAI(api_key=_API_KEY, base_url=os.environ.get('ASSISTANT_BASE_URL', 'https://api.deepseek.com')) if _API_KEY else None
+_client = OpenAI(
+    api_key=_API_KEY,
+    base_url=os.environ.get('ASSISTANT_BASE_URL', 'https://api.deepseek.com'),
+    timeout=CALL_TIMEOUT_SECONDS,
+    max_retries=1,
+) if _API_KEY else None
 
 MAX_ANSWER_TOKENS = 800
 MAX_ANSWER_CHARS = 1200
@@ -118,7 +125,8 @@ def platform_assistant(req: AssistantRequest):
         except Exception as e:
             last_error = e
     if data is None and last_error is not None:
-        raise HTTPException(status_code=500, detail=f"Assistant Error: {str(last_error)}")
+        print(f"[platform-assistant] failed: {last_error!r}", flush=True)
+        raise HTTPException(status_code=500, detail="ASSISTANT_FAILED")
 
     if not isinstance(data, dict):
         raise HTTPException(status_code=500, detail="EMPTY_ANSWER")
