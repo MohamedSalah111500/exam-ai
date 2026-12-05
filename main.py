@@ -20,6 +20,7 @@ from exam_generation import generate_questions, join_pages
 from homework import router as homework_router
 from platform_assistant import router as platform_assistant_router
 from ai_writing import router as ai_writing_router
+from student_report import router as student_report_router
 from safe_files import MAX_PDF_PAGES, UnsafeFileError, check_office_zip
 
 CHAT_CALL_TIMEOUT = 150
@@ -55,6 +56,7 @@ app = FastAPI()
 app.include_router(homework_router)
 app.include_router(platform_assistant_router)
 app.include_router(ai_writing_router)
+app.include_router(student_report_router)
 
 app.add_middleware(
     CORSMiddleware,
