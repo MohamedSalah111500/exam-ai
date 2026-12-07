@@ -44,6 +44,9 @@ SYSTEM_PROMPT = (
     "status Pass/Fail/Pending). Exam titles usually name the lesson or unit, so the title IS the topic.\n"
     "- exams.weakest / exams.strongest: already ranked by score. exams.missedItems: exams the student did not take. "
     "exams.trend: Up/Down/Stable over time, or null when there are too few exams.\n"
+    "- exams.mistakes: questions the student answered wrongly (examTitle, question, studentAnswer, correctAnswer), "
+    "weakest exams first. Read them to find the concepts or skills the student keeps getting wrong and name them "
+    "in weaknesses, recommendations and the student message. Do not copy whole questions; summarise the concept.\n"
     "- homework: submitted, missing, late, graded percent per title.\n"
     "- attendance: present/late/absent/excused counts and the rate.\n"
     "- courses: online course progress (completed of total lessons, last access).\n"
@@ -79,7 +82,7 @@ class StudentReportRequest(BaseModel):
 
 def _trim_rows(data: Dict[str, Any]) -> Dict[str, Any]:
     trimmed = json.loads(json.dumps(data))
-    for section, key in (("exams", "items"), ("exams", "missedItems"), ("homework", "items"), ("attendance", "absences")):
+    for section, key in (("exams", "items"), ("exams", "missedItems"), ("exams", "mistakes"), ("homework", "items"), ("attendance", "absences")):
         part = trimmed.get(section)
         if isinstance(part, dict) and isinstance(part.get(key), list):
             part[key] = part[key][-MAX_ROWS:]
