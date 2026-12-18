@@ -1,45 +1,58 @@
-import io
 import json
 import logging
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional, Tuple
 
-import docx2txt
-import pymupdf
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
 from openai import OpenAI
-from pptx import Presentation
 from pydantic import BaseModel, Field
 
 from config import DEEPSEEK_MODEL
-from deck import LAYOUTS, MAX_SLIDES, MIN_SLIDES, clean_text, normalize_deck, normalize_slide
-from exam_generation import join_pages
-from office_reader import office_kind
+from deck import MAX_SLIDES, MIN_SLIDES, clean_text, normalize_deck, normalize_slide
 from pptx_render import THEME_KEYS, render_deck
-from safe_files import MAX_PDF_PAGES, UnsafeFileError, check_office_zip, download
+from safe_files import UnsafeFileError, download
+from source_text import MAX_SOURCE_CHARS, extract_isolated
 
 router = APIRouter(prefix="/tools")
 logger = logging.getLogger(__name__)
 
-CALL_TIMEOUT_SECONDS = 150
+GENERATE_SECONDS = 240
+REWRITE_SECONDS = 90
+CHUNK_RESERVE_SECONDS = 130
+MIN_CALL_SECONDS = 15
+RETRY_MIN_SECONDS = 45
 MAX_SOURCE_BYTES = 15 * 1024 * 1024
-MAX_SOURCE_CHARS = 60000
 MAX_LOGO_BYTES = 2 * 1024 * 1024
-CHUNK_SLIDES = 5
+CHUNK_SLIDES = 4
 OUTLINE_TOKENS = 2500
-CHUNK_TOKENS = 6000
+CHUNK_TOKENS = 5000
+REWRITE_TOKENS = 2500
+GENERATION_SLOTS = 4
+REWRITE_SLOTS = 6
+EXTRACT_SLOTS = 3
+FREE_LAYOUTS = ("bullets", "twoColumns", "comparison", "steps", "definition", "table")
+SOURCE_PASS_THROUGH = ("SOURCE_TYPE_NOT_SUPPORTED", "SOURCE_UNREADABLE", "SOURCE_TOO_LARGE")
 PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 _API_KEY = os.environ.get("TOOLS_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
 _client = OpenAI(
     api_key=_API_KEY,
     base_url=os.environ.get("TOOLS_BASE_URL", "https://api.deepseek.com"),
-    timeout=CALL_TIMEOUT_SECONDS,
-    max_retries=1,
+    timeout=GENERATE_SECONDS,
+    max_retries=0,
 ) if _API_KEY else None
+
+_generation_slots = threading.BoundedSemaphore(GENERATION_SLOTS)
+_rewrite_slots = threading.BoundedSemaphore(REWRITE_SLOTS)
+_extract_slots = threading.BoundedSemaphore(EXTRACT_SLOTS)
 
 LANGUAGES = {
     "ar": "Modern Standard Arabic (formal فصحى, never colloquial or Egyptian dialect)",
@@ -99,46 +112,83 @@ REWRITE_PROMPT = (
 
 
 class PresentationRequest(BaseModel):
-    topic: str
-    subject: Optional[str] = None
-    stage: Optional[str] = None
-    language: str = "ar"
+    topic: str = Field(max_length=2000)
+    subject: Optional[str] = Field(default=None, max_length=200)
+    stage: Optional[str] = Field(default=None, max_length=200)
+    language: str = Field(default="ar", max_length=20)
     slideCount: int = 10
-    sourceText: Optional[str] = None
-    instructions: Optional[str] = None
+    sourceText: Optional[str] = Field(default=None, max_length=200000)
+    instructions: Optional[str] = Field(default=None, max_length=5000)
     includeQuiz: bool = True
     includeNotes: bool = True
 
 
 class RewriteRequest(BaseModel):
-    deckTitle: str
-    language: str = "ar"
-    stage: Optional[str] = None
+    deckTitle: str = Field(max_length=2000)
+    language: str = Field(default="ar", max_length=20)
+    stage: Optional[str] = Field(default=None, max_length=200)
     slide: Dict[str, Any]
-    instructions: Optional[str] = None
-    sourceText: Optional[str] = None
+    instructions: Optional[str] = Field(default=None, max_length=5000)
+    sourceText: Optional[str] = Field(default=None, max_length=200000)
 
 
 class RenderRequest(BaseModel):
     deck: Dict[str, Any]
-    theme: str = "classic"
-    brandName: Optional[str] = None
-    brandColor: Optional[str] = None
+    theme: str = Field(default="classic", max_length=40)
+    brandName: Optional[str] = Field(default=None, max_length=200)
+    brandColor: Optional[str] = Field(default=None, max_length=20)
     logoUrl: Optional[str] = Field(default=None, max_length=1000)
 
 
-def _language(value: Optional[str]) -> str:
-    code = (value or "ar").strip().lower()[:2]
+class Deadline:
+    def __init__(self, seconds: float):
+        self.end = time.monotonic() + seconds
+
+    def left(self) -> float:
+        return self.end - time.monotonic()
+
+    def reserve(self, seconds: float) -> "Deadline":
+        part = Deadline(0)
+        part.end = self.end - seconds
+        return part
+
+
+@contextmanager
+def _slot(semaphore: threading.BoundedSemaphore):
+    if not semaphore.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="TOOLS_BUSY")
+    try:
+        yield
+    finally:
+        semaphore.release()
+
+
+async def tools_validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith(router.prefix + "/"):
+        return JSONResponse(status_code=422, content={"detail": "INVALID_REQUEST"})
+    return await request_validation_exception_handler(request, exc)
+
+
+def _language(value: Any) -> str:
+    code = value.strip().lower()[:2] if isinstance(value, str) else "ar"
     return code if code in LANGUAGES else "ar"
 
 
-def _ask(system: str, user: str, max_tokens: int, temperature: float = 0.4) -> Dict[str, Any]:
+def _source(value: Optional[str]) -> str:
+    return (value or "").strip()[:MAX_SOURCE_CHARS].replace("===", "= = =")
+
+
+def _ask(system: str, user: str, max_tokens: int, deadline: Deadline, temperature: float = 0.4) -> Dict[str, Any]:
+    timeout = deadline.left()
+    if timeout < MIN_CALL_SECONDS:
+        raise TimeoutError("NO_TIME_LEFT")
     response = _client.chat.completions.create(
         model=DEEPSEEK_MODEL,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         response_format={"type": "json_object"},
         temperature=temperature,
         max_tokens=max_tokens,
+        timeout=timeout,
     )
     parsed = json.loads((response.choices[0].message.content or "").strip())
     if not isinstance(parsed, dict):
@@ -146,9 +196,11 @@ def _ask(system: str, user: str, max_tokens: int, temperature: float = 0.4) -> D
     return parsed
 
 
-def _retry(action, attempts: int = 2):
+def _retry(action, deadline: Deadline, attempts: int = 2):
     error: Optional[Exception] = None
-    for _ in range(attempts):
+    for attempt in range(attempts):
+        if attempt and deadline.left() < MIN_CALL_SECONDS:
+            break
         try:
             result = action()
             if result:
@@ -159,29 +211,29 @@ def _retry(action, attempts: int = 2):
     raise HTTPException(status_code=502, detail="GENERATION_FAILED") from error
 
 
-def _context(req: PresentationRequest, language: str, count: int) -> str:
-    source = (req.sourceText or "").strip()[:MAX_SOURCE_CHARS]
+def _context(req: PresentationRequest, language: str, count: int, include_quiz: bool) -> str:
     return "\n".join([
-        f"=== SOURCE ===\n{source or '-'}\n=== END SOURCE ===",
+        f"=== SOURCE ===\n{_source(req.sourceText) or '-'}\n=== END SOURCE ===",
         f"TOPIC: {clean_text(req.topic, 200)}",
         f"SUBJECT: {clean_text(req.subject, 80) or '-'}",
         f"STAGE: {clean_text(req.stage, 80) or '-'}",
         f"WRITE IN: {LANGUAGES[language]}",
         f"SLIDE COUNT: {count}",
-        f"INCLUDE A QUIZ SLIDE: {'yes, one or two quiz slides before the summary' if req.includeQuiz and count >= 5 else 'no'}",
+        f"INCLUDE A QUIZ SLIDE: {'yes, one or two quiz slides before the summary' if include_quiz else 'no'}",
         f"TEACHER INSTRUCTIONS: {clean_text(req.instructions, 500) or '-'}",
     ])
 
 
-def _outline(context: str, count: int, include_quiz: bool) -> Dict[str, Any]:
+def _outline(context: str, count: int, include_quiz: bool, deadline: Deadline) -> Dict[str, Any]:
     def attempt():
-        raw = _ask(OUTLINE_PROMPT, context, OUTLINE_TOKENS)
-        slides = [s for s in raw.get("slides") or [] if isinstance(s, dict)] if isinstance(raw.get("slides"), list) else []
-        if len(slides) < min(count, MIN_SLIDES):
+        raw = _ask(OUTLINE_PROMPT, context, OUTLINE_TOKENS, deadline)
+        slides = [s for s in raw["slides"] if isinstance(s, dict)] if isinstance(raw.get("slides"), list) else []
+        if len(slides) < count:
             return None
         slides = slides[:count]
         for slide in slides:
-            if slide.get("layout") not in LAYOUTS or slide.get("layout") == "title" or (slide.get("layout") == "quiz" and not include_quiz):
+            layout = slide.get("layout")
+            if layout not in FREE_LAYOUTS and not (layout == "quiz" and include_quiz):
                 slide["layout"] = "bullets"
         slides[0]["layout"] = "title"
         slides[-1]["layout"] = "summary"
@@ -190,63 +242,103 @@ def _outline(context: str, count: int, include_quiz: bool) -> Dict[str, Any]:
             "subtitle": clean_text(raw.get("subtitle"), 160),
             "slides": [{"layout": s["layout"], "title": clean_text(s.get("title"), 80), "focus": clean_text(s.get("focus"), 300)} for s in slides],
         }
-    return _retry(attempt)
+    return _retry(attempt, deadline)
 
 
-def _chunk(context: str, plan: Dict[str, Any], start: int, end: int) -> List[Dict[str, Any]]:
+def _planned_slide(written: Dict[str, Any], planned: Dict[str, Any], plan: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if planned["layout"] in ("title", "summary", "quiz") or written.get("layout") not in FREE_LAYOUTS:
+        written["layout"] = planned["layout"]
+    if not isinstance(written.get("title"), str) or not written["title"].strip():
+        written["title"] = planned["title"] or plan["title"]
+    if planned["layout"] == "title":
+        written["text"] = written.get("text") or plan["subtitle"]
+    slide = normalize_slide(written)
+    return slide if slide and slide["title"] else None
+
+
+def _chunk(context: str, plan: Dict[str, Any], start: int, end: int, deadline: Deadline) -> Dict[int, Dict[str, Any]]:
     request = (
         f"{context}\n\n=== PLAN ===\n{json.dumps(plan, ensure_ascii=False)}\n=== END PLAN ===\n"
         f"Write slides {start + 1} to {end} of the plan ({end - start} slides)."
     )
+    try:
+        raw = _ask(CONTENT_PROMPT, request, CHUNK_TOKENS, deadline)
+    except Exception as exc:
+        logger.warning("Presentation slides %d-%d failed: %r", start + 1, end, exc)
+        return {}
+    items = raw.get("slides") if isinstance(raw.get("slides"), list) else []
+    slides = {}
+    for offset, index in enumerate(range(start, end)):
+        written = items[offset] if offset < len(items) and isinstance(items[offset], dict) else None
+        slide = _planned_slide(written, plan["slides"][index], plan) if written else None
+        if slide:
+            slides[index] = slide
+    return slides
 
-    def attempt():
-        raw = _ask(CONTENT_PROMPT, request, CHUNK_TOKENS)
-        items = raw.get("slides") if isinstance(raw.get("slides"), list) else []
-        slides = []
-        for offset, planned in enumerate(plan["slides"][start:end]):
-            written = items[offset] if offset < len(items) and isinstance(items[offset], dict) else None
-            if written is None:
-                return None
-            if planned["layout"] in ("title", "summary"):
-                written["layout"] = planned["layout"]
-            if planned["layout"] == "title":
-                written["title"] = written.get("title") or plan["title"]
-                written["text"] = written.get("text") or plan["subtitle"]
-            slide = normalize_slide(written)
-            if slide is None:
-                return None
-            slides.append(slide)
-        return slides
-    return _retry(attempt)
+
+def _ranges(indices: List[int]) -> List[Tuple[int, int]]:
+    ranges: List[Tuple[int, int]] = []
+    for index in indices:
+        if ranges and ranges[-1][1] == index and index - ranges[-1][0] < CHUNK_SLIDES:
+            ranges[-1] = (ranges[-1][0], index + 1)
+        else:
+            ranges.append((index, index + 1))
+    return ranges
+
+
+def _fallback(index: int, plan: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    planned = plan["slides"][index]
+    if planned["layout"] == "title":
+        return normalize_slide({"layout": "title", "title": plan["title"], "text": plan["subtitle"]})
+    layout = "summary" if planned["layout"] == "summary" else "bullets"
+    return normalize_slide({"layout": layout, "title": planned["title"] or plan["title"], "bullets": [planned["focus"]]})
 
 
 def generate_presentation(req: PresentationRequest) -> Dict[str, Any]:
+    deadline = Deadline(GENERATE_SECONDS)
     language = _language(req.language)
     count = max(MIN_SLIDES, min(MAX_SLIDES, int(req.slideCount or 10)))
-    context = _context(req, language, count)
-    plan = _outline(context, count, req.includeQuiz and count >= 5)
-    ranges = [(start, min(start + CHUNK_SLIDES, len(plan["slides"]))) for start in range(0, len(plan["slides"]), CHUNK_SLIDES)]
-    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-        parts = list(pool.map(lambda r: _chunk(context, plan, *r), ranges))
-    slides = [slide for part in parts for slide in part]
+    include_quiz = req.includeQuiz and count >= 5
+    context = _context(req, language, count, include_quiz)
+    plan = _outline(context, count, include_quiz, deadline.reserve(CHUNK_RESERVE_SECONDS))
+    slides: Dict[int, Dict[str, Any]] = {}
+    for round_index in range(2):
+        missing = [i for i in range(count) if i not in slides]
+        if not missing or (round_index and deadline.left() < RETRY_MIN_SECONDS):
+            break
+        ranges = _ranges(missing)
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            for part in pool.map(lambda r: _chunk(context, plan, r[0], r[1], deadline), ranges):
+                slides.update(part)
+    missing = [i for i in range(count) if i not in slides]
+    if len(missing) > max(1, count // 3):
+        raise HTTPException(status_code=502, detail="GENERATION_FAILED")
+    for index in missing:
+        logger.warning("Presentation slide %d replaced by its plan", index + 1)
+        slides[index] = _fallback(index, plan)
+    ordered = [slides[i] for i in range(count)]
+    if None in ordered:
+        raise HTTPException(status_code=502, detail="GENERATION_FAILED")
     if not req.includeNotes:
-        for slide in slides:
+        for slide in ordered:
             slide["notes"] = ""
-    deck = normalize_deck({"title": plan["title"], "subtitle": plan["subtitle"], "slides": slides}, language)
-    if deck is None:
+    deck = normalize_deck({"title": plan["title"], "subtitle": plan["subtitle"], "slides": ordered}, language, strict=True)
+    if deck is None or len(deck["slides"]) != count:
         raise HTTPException(status_code=502, detail="GENERATION_FAILED")
     return deck
 
 
 def rewrite_slide(req: RewriteRequest) -> Dict[str, Any]:
+    deadline = Deadline(REWRITE_SECONDS)
     language = _language(req.language)
+    deck_title = clean_text(req.deckTitle, 80)
     current = normalize_slide(req.slide)
     if current is None:
         raise HTTPException(status_code=400, detail="INVALID_SLIDE")
-    source = (req.sourceText or "").strip()[:MAX_SOURCE_CHARS]
+    current["title"] = current["title"] or deck_title
     request = "\n".join([
-        f"=== SOURCE ===\n{source or '-'}\n=== END SOURCE ===",
-        f"DECK TITLE: {clean_text(req.deckTitle, 80)}",
+        f"=== SOURCE ===\n{_source(req.sourceText) or '-'}\n=== END SOURCE ===",
+        f"DECK TITLE: {deck_title}",
         f"STAGE: {clean_text(req.stage, 80) or '-'}",
         f"WRITE IN: {LANGUAGES[language]}",
         f"CURRENT SLIDE: {json.dumps(current, ensure_ascii=False)}",
@@ -254,39 +346,18 @@ def rewrite_slide(req: RewriteRequest) -> Dict[str, Any]:
     ])
 
     def attempt():
-        raw = _ask(REWRITE_PROMPT, request, 2500, temperature=0.6)
+        raw = _ask(REWRITE_PROMPT, request, REWRITE_TOKENS, deadline, temperature=0.6)
         written = raw.get("slide") if isinstance(raw.get("slide"), dict) else None
         if written is None:
             return None
-        if current["layout"] in ("title", "summary"):
+        if current["layout"] in ("title", "summary") or written.get("layout") in ("title", "summary"):
             written["layout"] = current["layout"]
-        return normalize_slide(written)
-    return _retry(attempt)
-
-
-def extract_source(data: bytes, filename: str) -> str:
-    head = data[:8].lstrip()
-    name = (filename or "").lower()
-    if head.startswith(b"%PDF"):
-        with pymupdf.open(stream=data, filetype="pdf") as document:
-            pages = [document[i].get_text() for i in range(min(document.page_count, MAX_PDF_PAGES))]
-        return join_pages(pages)
-    if data[:2] == b"PK":
-        check_office_zip(data)
-        kind = office_kind(data)
-        if kind == "docx":
-            return docx2txt.process(io.BytesIO(data)) or ""
-        if kind == "pptx":
-            texts = []
-            for slide in Presentation(io.BytesIO(data)).slides:
-                for shape in slide.shapes:
-                    if shape.has_text_frame and shape.text_frame.text.strip():
-                        texts.append(shape.text_frame.text.strip())
-            return "\n".join(texts)
-        raise UnsafeFileError("SOURCE_TYPE_NOT_SUPPORTED")
-    if name.endswith(".txt"):
-        return data.decode("utf-8", errors="ignore")
-    raise UnsafeFileError("SOURCE_TYPE_NOT_SUPPORTED")
+        slide = normalize_slide(written)
+        if slide is None:
+            return None
+        slide["title"] = slide["title"] or current["title"]
+        return slide if slide["title"] else None
+    return _retry(attempt, deadline)
 
 
 @router.post("/extract-text")
@@ -297,10 +368,12 @@ async def extract_text(file: UploadFile = File(...)):
     if len(data) > MAX_SOURCE_BYTES:
         raise HTTPException(status_code=400, detail="SOURCE_TOO_LARGE")
     try:
-        text = await run_in_threadpool(extract_source, data, file.filename or "")
+        with _slot(_extract_slots):
+            text = await run_in_threadpool(extract_isolated, data, file.filename or "")
     except UnsafeFileError as exc:
-        code = exc.code if exc.code == "SOURCE_TYPE_NOT_SUPPORTED" else "SOURCE_UNSAFE"
-        raise HTTPException(status_code=400, detail=code)
+        raise HTTPException(status_code=400, detail=exc.code if exc.code in SOURCE_PASS_THROUGH else "SOURCE_UNSAFE")
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("Source file not readable: %r", exc)
         raise HTTPException(status_code=400, detail="SOURCE_UNREADABLE")
@@ -316,14 +389,16 @@ async def presentation_generate(req: PresentationRequest):
         raise HTTPException(status_code=503, detail="TOOLS_AI_NOT_CONFIGURED")
     if not clean_text(req.topic, 200):
         raise HTTPException(status_code=400, detail="TOPIC_REQUIRED")
-    return await run_in_threadpool(generate_presentation, req)
+    with _slot(_generation_slots):
+        return await run_in_threadpool(generate_presentation, req)
 
 
 @router.post("/presentation/rewrite-slide")
 async def presentation_rewrite_slide(req: RewriteRequest):
     if _client is None:
         raise HTTPException(status_code=503, detail="TOOLS_AI_NOT_CONFIGURED")
-    return {"slide": await run_in_threadpool(rewrite_slide, req)}
+    with _slot(_rewrite_slots):
+        return {"slide": await run_in_threadpool(rewrite_slide, req)}
 
 
 def _logo(url: Optional[str]) -> Optional[bytes]:
@@ -338,7 +413,8 @@ def _logo(url: Optional[str]) -> Optional[bytes]:
 
 
 def _render(req: RenderRequest) -> bytes:
-    deck = normalize_deck(req.deck, _language(req.deck.get("language")))
+    language = req.deck.get("language")
+    deck = normalize_deck(req.deck, _language(language), strict=True) if language is None or isinstance(language, str) else None
     if deck is None:
         raise HTTPException(status_code=400, detail="INVALID_DECK")
     theme = req.theme if req.theme in THEME_KEYS else "classic"

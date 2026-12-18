@@ -1,10 +1,12 @@
 import io
+import logging
 import math
 import re
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from lxml import etree
+from PIL import Image
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
@@ -12,11 +14,14 @@ from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 
+logger = logging.getLogger(__name__)
+
 SLIDE_W = 13.333
 SLIDE_H = 7.5
 MARGIN = 0.7
 FONT = "Arial"
 DEFAULT_ACCENT = "556EE6"
+MAX_LOGO_PIXELS = 40_000_000
 
 THEMES = {
     "classic": {"bg": "FFFFFF", "text": "1F2937", "muted": "6B7280", "surface": "F3F4F6", "line": "E5E7EB", "band": False, "round": False},
@@ -31,19 +36,22 @@ LABELS = {
     "en": {"options": "ABCD", "answer": "Correct answer", "slide": "Slide"},
 }
 
+LINE_HEIGHT = 1.32
+_WIDTHS = {char: width for chars, width in (
+    ("ijl", 0.23), (" !,./:;I[]\\ft'|", 0.28), ("()-r`{}\"", 0.34), ("*", 0.39), ("^", 0.47),
+    ("Jckvxyzs", 0.5), ("0123456789abdeghnopqu?$#_L", 0.56), ("+<=>~", 0.59), ("FTZ", 0.62),
+    ("ABEKPSVXY&", 0.67), ("CDHNRUw", 0.73), ("GOQ", 0.78), ("Mm", 0.84), ("%", 0.89), ("W", 0.95), ("@", 1.02),
+) for char in chars}
 _HEX = re.compile(r"^#?([0-9a-fA-F]{6})$")
-_LTR_WORD = r"[A-Za-z0-9\u0660-\u0669][A-Za-z0-9\u0660-\u0669.,:+\-_/=^%°²³]*"
-_LTR = re.compile(_LTR_WORD + r"(?:[ /]+" + _LTR_WORD + r")*")
+_RTL_CHARS = "\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF"
+_STRONG = "A-Za-z0-9\u00C0-\u024F\u0370-\u03FF\u2070-\u209F\u00B2\u00B3\u00B9"
+_LTR = re.compile(rf"[-\u2212+(\[{{]*[{_STRONG}](?:[^{_RTL_CHARS}\n]*[{_STRONG})\]}}%°′″!])?[-+\u207A\u207B]*")
 
 
 def _segments(text: str):
     segments, position = [], 0
     for match in _LTR.finditer(text):
         start, end = match.span()
-        while end > start and text[end - 1] in ".,:":
-            end -= 1
-        if end <= start:
-            continue
         if start > position:
             segments.append((text[position:start], False))
         segments.append((text[start:end], True))
@@ -74,14 +82,38 @@ def _mix(value: str, other: str, ratio: float) -> str:
     return "".join(f"{round(x + (y - x) * ratio):02X}" for x, y in zip(a, b))
 
 
-def _readable_accent(accent: str, bg: str) -> str:
-    light_bg = _luminance(bg) > 0.5
-    for _ in range(6):
-        contrast = (max(_luminance(accent), _luminance(bg)) + 0.05) / (min(_luminance(accent), _luminance(bg)) + 0.05)
-        if contrast >= 3:
+def _contrast(first: str, second: str) -> float:
+    light, dark = sorted((_luminance(first), _luminance(second)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def _readable(color: str, backgrounds: List[str], ratio: float) -> str:
+    target = "000000" if _luminance(backgrounds[0]) > 0.5 else "FFFFFF"
+    for _ in range(12):
+        if min(_contrast(color, bg) for bg in backgrounds) >= ratio:
             break
-        accent = _mix(accent, "000000" if light_bg else "FFFFFF", 0.25)
-    return accent
+        color = _mix(color, target, 0.2)
+    return color
+
+
+def _contrast_text(color: str) -> str:
+    return max(("FFFFFF", "111827"), key=lambda text: _contrast(text, color))
+
+
+def _logo_png(data: Optional[bytes]) -> Optional[bytes]:
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > MAX_LOGO_PIXELS:
+                raise ValueError("LOGO_TOO_LARGE")
+            image.thumbnail((800, 800))
+            buffer = io.BytesIO()
+            image.convert("RGBA").save(buffer, "PNG")
+            return buffer.getvalue()
+    except Exception as exc:
+        logger.info("Logo skipped: %r", exc)
+        return None
 
 
 class Deck:
@@ -90,11 +122,12 @@ class Deck:
         self.rtl = deck.get("language") == "ar"
         self.labels = LABELS["ar" if self.rtl else "en"]
         self.theme = dict(THEMES.get(theme, THEMES["classic"]))
-        self.accent = _readable_accent(_hex(brand_color, DEFAULT_ACCENT), self.theme["bg"])
-        self.on_accent = "FFFFFF" if _luminance(self.accent) < 0.45 else "111827"
+        self.accent = _readable(_hex(brand_color, DEFAULT_ACCENT), [self.theme["bg"]], 3)
+        self.on_accent = _contrast_text(self.accent)
         self.soft = _mix(self.accent, self.theme["surface"] if theme != "dark" else "111827", 0.85)
+        self.accent_text = _readable(self.accent, [self.theme["bg"], self.theme["surface"], self.soft], 4.5)
         self.brand_name = (brand_name or "").strip()[:60]
-        self.logo = logo
+        self.logo = _logo_png(logo)
         self.prs = Presentation()
         self.prs.slide_width = Inches(SLIDE_W)
         self.prs.slide_height = Inches(SLIDE_H)
@@ -190,7 +223,7 @@ class Deck:
 
     def _title_text(self, slide, text, top=0.45, height=1.0, size=None):
         width = SLIDE_W - 2 * MARGIN
-        size = size or fit_size([text], width, height, 36, 24, spacing=1.15, gap=0)
+        size = size or fit_size([text], width, height, 36, 24, gap=0, bold=True)
         frame = self._box(slide, self.x(MARGIN, width), top, width, height, MSO_ANCHOR.BOTTOM)
         self._paragraph(frame, text, size, self.theme["text"], bold=True, first=True)
         self._rect(slide, self.x(MARGIN, 1.3), top + height + 0.12, 1.3, 0.07, self.accent)
@@ -238,13 +271,13 @@ class Deck:
         width = SLIDE_W - 2 * MARGIN - 0.5
         left = self.x(MARGIN + 0.4, width)
         frame = self._box(slide, left, 2.0, width, 1.9, MSO_ANCHOR.BOTTOM)
-        self._paragraph(frame, title, fit_size([title], width, 1.9, 48, 30, spacing=1.15, gap=0), self.theme["text"], bold=True, first=True)
+        self._paragraph(frame, title, fit_size([title], width, 1.9, 48, 24, gap=0, bold=True), self.theme["text"], bold=True, first=True)
         if subtitle:
             frame = self._box(slide, left, 4.0, width, 1.0)
             self._paragraph(frame, subtitle, fit_size([subtitle], width, 1.0, 24, 16, gap=0), self.theme["muted"], first=True)
         if self.brand_name:
             frame = self._box(slide, left, 5.6, width, 0.5, MSO_ANCHOR.MIDDLE)
-            self._paragraph(frame, self.brand_name, 18, self.accent, bold=True, first=True)
+            self._paragraph(frame, self.brand_name, 18, self.accent_text, bold=True, first=True)
 
     def _list(self, slide, items, left, top, width, height, marker, max_pt=26, min_pt=14, color=None):
         indent = 0.45
@@ -271,7 +304,7 @@ class Deck:
         row = min(area / len(steps), 1.15)
         circle = min(0.62, row - 0.15)
         text_width = SLIDE_W - 2 * MARGIN - circle - 0.3
-        size = fit_size(steps, text_width, row * len(steps) - 0.05 * len(steps), 24, 14, gap=0.2)
+        size = min(fit_size([step], text_width, row - 0.05, 24, 12, gap=0) for step in steps)
         for i, step in enumerate(steps):
             y = top + i * row
             dot = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(self.x(MARGIN, circle)), Inches(y + (row - circle) / 2 - 0.05),
@@ -289,31 +322,31 @@ class Deck:
 
     def _columns(self, slide, data, filled):
         top = self._title_text(slide, data["title"])
-        gap = 0.4
+        gap, indent = 0.4, 0.4
         width = (SLIDE_W - 2 * MARGIN - gap) / 2
         height = SLIDE_H - top - 0.8
         columns = [data["left"], data["right"]]
         has_heading = any(c["heading"] for c in columns)
-        densest = max((c["bullets"] for c in columns), key=lambda b: sum(map(len, b)))
-        size = fit_size(densest, width - 1.0, height - (1.1 if has_heading else 0.4), 22, 14)
+        body_top = top + (0.85 if has_heading else 0.15)
+        body_height = top + height - body_top - 0.15
+        size = min(fit_size(c["bullets"], width - 0.6 - indent, body_height, 22, 12, gap=0.5) for c in columns)
+        heading_size = min(fit_size([c["heading"]], width - 0.8, 0.7, 20, 12, gap=0, bold=True) for c in columns)
         colors = [self.accent, _mix(self.accent, "111827" if _luminance(self.theme["bg"]) > 0.5 else "FFFFFF", 0.35)]
         for i, column in enumerate(columns):
             left = self.x(MARGIN + i * (width + gap), width)
             self._card(slide, left, top - 0.1, width, height + 0.1)
-            body_top = top + 0.15
             if has_heading:
                 if filled:
                     head = self._rect(slide, left, top - 0.1, width, 0.75, colors[i], rounded=self.theme["round"])
                     frame = head.text_frame
                     frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-                    self._paragraph(frame, column["heading"], 20, _contrast_text(colors[i]), bold=True, first=True, align=PP_ALIGN.CENTER)
+                    frame.margin_left = frame.margin_right = Inches(0.3)
+                    frame.margin_top = frame.margin_bottom = Inches(0.02)
+                    self._paragraph(frame, column["heading"], heading_size, _contrast_text(colors[i]), bold=True, first=True, align=PP_ALIGN.CENTER)
                 else:
-                    frame = self._box(slide, left + 0.3, top + 0.05, width - 0.6, 0.6, MSO_ANCHOR.MIDDLE)
-                    self._paragraph(frame, column["heading"], 20, self.accent, bold=True, first=True)
-                body_top = top + 0.85
-            frame_height = top + height - body_top - 0.15
-            indent = 0.4
-            frame = self._box(slide, left + 0.3, body_top, width - 0.6, frame_height)
+                    frame = self._box(slide, left + 0.3, top - 0.05, width - 0.6, 0.8, MSO_ANCHOR.MIDDLE)
+                    self._paragraph(frame, column["heading"], heading_size, self.accent_text, bold=True, first=True)
+            frame = self._box(slide, left + 0.3, body_top, width - 0.6, body_height)
             for j, item in enumerate(column["bullets"]):
                 self._paragraph(frame, item, size, self.theme["text"], first=j == 0, space_after=size * 0.5, bullet="●", indent=indent)
 
@@ -331,7 +364,7 @@ class Deck:
         self._card(slide, MARGIN, top, width, card_height, self.soft)
         self._rect(slide, self.x(MARGIN, 0.12), top, 0.12, card_height, self.accent)
         frame = self._box(slide, self.x(MARGIN + 0.5, width - 0.9), top + 0.2, width - 0.9, card_height - 0.4, MSO_ANCHOR.MIDDLE)
-        self._paragraph(frame, data["text"], fit_size([data["text"]], width - 0.9, card_height - 0.4, 30, 16, gap=0), self.theme["text"], first=True)
+        self._paragraph(frame, data["text"], fit_size([data["text"]], width - 0.9, card_height - 0.4, 30, 14, gap=0), self.theme["text"], first=True)
         if examples:
             y = top + card_height + 0.3
             self._list(slide, examples, MARGIN, y, width, SLIDE_H - y - 0.8, "◆", max_pt=22)
@@ -344,10 +377,8 @@ class Deck:
         cols, count = len(headers), len(rows) + 1
         width = SLIDE_W - 2 * MARGIN
         height = SLIDE_H - top - 0.8
-        cells = [c for r in rows for c in r] + headers
-        longest = max(cells, key=lambda c: _wrapped_lines(c, 12) * 100 + len(c))
-        size = fit_size([longest], width / cols - 0.3, height / count - 0.12, 20, 11, gap=0)
-        height = min(height, count * max(0.6, (_wrapped_lines(longest, max(1, int((width / cols - 0.3) * 72 / (size * 0.55)))) * size * 1.2 + 12) / 72))
+        size, heights = _table_layout([headers] + rows, width / cols - 0.24, height)
+        height = sum(heights)
         shape = slide.shapes.add_table(count, cols, Inches(MARGIN), Inches(top), Inches(width), Inches(height))
         table = shape.table
         props = shape._element.graphic.graphicData.tbl.tblPr
@@ -360,7 +391,7 @@ class Deck:
         for c in range(cols):
             table.columns[c].width = Inches(width / cols)
         for r in range(count):
-            table.rows[r].height = Inches(height / count)
+            table.rows[r].height = Inches(heights[r])
             for c in range(cols):
                 cell = table.cell(r, c)
                 cell.fill.solid()
@@ -382,21 +413,21 @@ class Deck:
         quiz = data["quiz"]
         width = SLIDE_W - 2 * MARGIN
         frame = self._box(slide, self.x(MARGIN, width), top - 0.1, width, 1.45, MSO_ANCHOR.MIDDLE)
-        self._paragraph(frame, quiz["question"], fit_size([quiz["question"]], width, 1.35, 28, 16, gap=0), self.theme["text"], bold=True, first=True)
+        self._paragraph(frame, quiz["question"], fit_size([quiz["question"]], width, 1.45, 28, 14, gap=0, bold=True), self.theme["text"], bold=True, first=True)
         options = quiz["options"]
         gap = 0.3
         option_width = (width - gap) / 2
         rows = math.ceil(len(options) / 2)
         area_top = top + 1.55
         option_height = min(1.25, (SLIDE_H - area_top - 0.8 - gap * (rows - 1)) / rows)
-        size = fit_size(options, option_width - 1.3, option_height - 0.2, 22, 14, gap=0)
+        badge = 0.55
+        size = min(fit_size([o], option_width - badge - 0.75, option_height - 0.2, 22, 12, gap=0) for o in options)
         letters = self.labels["options"]
         for i, option in enumerate(options):
             col, row = i % 2, i // 2
             left = self.x(MARGIN + col * (option_width + gap), option_width)
             y = area_top + row * (option_height + gap)
             self._card(slide, left, y, option_width, option_height)
-            badge = 0.55
             dot = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(self.x(MARGIN + col * (option_width + gap) + 0.25, badge)),
                                          Inches(y + (option_height - badge) / 2), Inches(badge), Inches(badge))
             dot.fill.solid()
@@ -412,10 +443,6 @@ class Deck:
             self._paragraph(frame, option, size, self.theme["text"], first=True)
 
 
-def _contrast_text(color: str) -> str:
-    return "FFFFFF" if _luminance(color) < 0.45 else "111827"
-
-
 def _cell_border(cell, color: str) -> None:
     props = cell._tc.get_or_add_tcPr()
     for position, edge in enumerate(("a:lnL", "a:lnR", "a:lnT", "a:lnB")):
@@ -428,31 +455,54 @@ def _cell_border(cell, color: str) -> None:
         props.insert(position, line)
 
 
+def _char_width(char: str) -> float:
+    if char in _WIDTHS:
+        return _WIDTHS[char]
+    if "\u0600" <= char <= "\u06FF" or "\uFB50" <= char <= "\uFEFF":
+        return 0.55
+    return 0.6
+
+
+def _text_lines(text: str, width_pt: float, size: float, bold: bool) -> int:
+    scale = size * (1.1 if bold else 1.0)
+    room = width_pt / scale
+    space = _char_width(" ")
+    lines, current = 1, 0.0
+    for word in text.split():
+        length = sum(_char_width(c) for c in word)
+        if current and current + space + length > room:
+            lines += 1
+            current = 0.0
+        current += (space if current else 0.0) + length
+        while current > room:
+            lines += 1
+            current -= room
+    return lines
+
+
+def text_height(texts: List[str], width_in: float, size: float, gap: float = 0.6, bold: bool = False) -> float:
+    width_pt = max(1.0, (width_in - 0.1) * 72 * 0.96)
+    lines = sum(_text_lines(text, width_pt, size, bold) for text in texts)
+    return lines * size * LINE_HEIGHT + (len(texts) - 1) * size * gap + 0.06 * 72
+
+
 def fit_size(texts: List[str], width_in: float, height_in: float, max_pt: int, min_pt: int,
-             spacing: float = 1.2, gap: float = 0.6) -> int:
+             gap: float = 0.6, bold: bool = False) -> int:
     texts = [t for t in texts if t] or [""]
     for size in range(max_pt, min_pt - 1, -1):
-        per_line = max(1, int(width_in * 72 / (size * 0.52)))
-        lines = sum(max(1, _wrapped_lines(text, per_line)) for text in texts)
-        needed = lines * size * spacing + (len(texts) - 1) * size * gap
-        if needed <= height_in * 72:
+        if text_height(texts, width_in, size, gap, bold) <= height_in * 72:
             return size
     return min_pt
 
 
-def _wrapped_lines(text: str, per_line: int) -> int:
-    lines, current = 1, 0
-    for word in text.split():
-        length = len(word)
-        if current and current + 1 + length > per_line:
-            lines += 1
-            current = length
-        else:
-            current += length + (1 if current else 0)
-        while current > per_line:
-            lines += 1
-            current -= per_line
-    return lines
+def _table_layout(rows: List[List[str]], cell_width: float, available: float):
+    minimum = min(0.6, available / len(rows))
+    for size in range(20, 9, -1):
+        heights = [max(minimum, (max(text_height([c], cell_width, size, 0, r == 0) for c in row) + 0.08 * 72) / 72)
+                   for r, row in enumerate(rows)]
+        if sum(heights) <= available:
+            return size, heights
+    return 10, heights
 
 
 def render_deck(deck: Dict[str, Any], theme: str = "classic", brand_name: str = "", brand_color: Optional[str] = None,
