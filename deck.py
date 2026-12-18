@@ -35,7 +35,7 @@ def clean_text(value: Any, limit: int) -> str:
     text = re.sub(r"\s+", " ", _MARKDOWN.sub("", text)).strip()
     if len(text) <= limit:
         return text
-    cut = text[:limit].rstrip()
+    cut = text[:limit - 1].rstrip()
     space = cut.rfind(" ")
     return (cut[:space] if space > limit * 0.6 else cut).rstrip(" ,،;؛:") + "…"
 
@@ -138,6 +138,8 @@ def normalize_deck(raw: Any, language: str, max_slides: int = MAX_SLIDES) -> Opt
     title = clean_text(raw.get("title"), MAX_TITLE_CHARS) or (slides[0]["title"] if slides else "")
     if len(slides) < MIN_SLIDES or not title:
         return None
+    for slide in slides:
+        slide["title"] = slide["title"] or title
     return {
         "title": title,
         "subtitle": clean_text(raw.get("subtitle"), MAX_SUBTITLE_CHARS),

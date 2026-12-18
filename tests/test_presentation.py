@@ -97,10 +97,11 @@ def test_output_respects_every_limit(monkeypatch):
 
     for slide in result["slides"]:
         assert slide["layout"] in deck.LAYOUTS
-        assert len(slide["title"]) <= deck.MAX_TITLE_CHARS + 1
-        assert len(slide["notes"]) <= deck.MAX_NOTES_CHARS + 1
+        assert len(slide["title"]) <= deck.MAX_TITLE_CHARS
+        assert len(slide["notes"]) <= deck.MAX_NOTES_CHARS
+        assert slide["title"]
         for bullet in slide.get("bullets", []):
-            assert len(bullet) <= deck.MAX_BULLET_CHARS + 1
+            assert len(bullet) <= deck.MAX_BULLET_CHARS
             assert not bullet.startswith("-") and "**" not in bullet
         assert len(slide.get("bullets", [])) <= deck.MAX_BULLETS
         if slide["layout"] == "comparison":
