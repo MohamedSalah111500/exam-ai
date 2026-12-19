@@ -225,10 +225,12 @@ def _context(req: PresentationRequest, language: str, count: int, include_quiz: 
 
 
 def _outline(context: str, count: int, include_quiz: bool, deadline: Deadline) -> Dict[str, Any]:
+    shortest_usable: Dict[str, Any] = {}
+
     def attempt():
         raw = _ask(OUTLINE_PROMPT, context, OUTLINE_TOKENS, deadline)
         slides = [s for s in raw["slides"] if isinstance(s, dict)] if isinstance(raw.get("slides"), list) else []
-        if len(slides) < count:
+        if len(slides) < MIN_SLIDES:
             return None
         slides = slides[:count]
         for slide in slides:
@@ -237,12 +239,25 @@ def _outline(context: str, count: int, include_quiz: bool, deadline: Deadline) -
                 slide["layout"] = "bullets"
         slides[0]["layout"] = "title"
         slides[-1]["layout"] = "summary"
-        return {
+        plan = {
             "title": clean_text(raw.get("title"), 80) or clean_text(slides[0].get("title"), 80),
             "subtitle": clean_text(raw.get("subtitle"), 160),
             "slides": [{"layout": s["layout"], "title": clean_text(s.get("title"), 80), "focus": clean_text(s.get("focus"), 300)} for s in slides],
         }
-    return _retry(attempt, deadline)
+        if len(slides) == count:
+            return plan
+        if len(slides) > len(shortest_usable.get("slides", [])):
+            shortest_usable.clear()
+            shortest_usable.update(plan)
+        return None
+
+    try:
+        return _retry(attempt, deadline)
+    except HTTPException:
+        if not shortest_usable:
+            raise
+        logger.warning("Presentation outline has %d of %d slides; using it", len(shortest_usable["slides"]), count)
+        return shortest_usable
 
 
 def _planned_slide(written: Dict[str, Any], planned: Dict[str, Any], plan: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -291,7 +306,8 @@ def _fallback(index: int, plan: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if planned["layout"] == "title":
         return normalize_slide({"layout": "title", "title": plan["title"], "text": plan["subtitle"]})
     layout = "summary" if planned["layout"] == "summary" else "bullets"
-    return normalize_slide({"layout": layout, "title": planned["title"] or plan["title"], "bullets": [planned["focus"]]})
+    title = planned["title"] or plan["title"]
+    return normalize_slide({"layout": layout, "title": title, "bullets": [planned["focus"] or title]})
 
 
 def generate_presentation(req: PresentationRequest) -> Dict[str, Any]:
@@ -301,6 +317,7 @@ def generate_presentation(req: PresentationRequest) -> Dict[str, Any]:
     include_quiz = req.includeQuiz and count >= 5
     context = _context(req, language, count, include_quiz)
     plan = _outline(context, count, include_quiz, deadline.reserve(CHUNK_RESERVE_SECONDS))
+    count = len(plan["slides"])
     slides: Dict[int, Dict[str, Any]] = {}
     for round_index in range(2):
         missing = [i for i in range(count) if i not in slides]

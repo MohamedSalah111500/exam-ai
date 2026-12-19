@@ -338,13 +338,27 @@ def test_the_chunk_cannot_add_quizzes_or_covers(monkeypatch):
     assert "quiz" not in layouts and "title" not in layouts[1:]
 
 
-def test_a_short_outline_is_retried_and_never_accepted(monkeypatch):
-    api, completions = make_api(monkeypatch, outline_reply=outline(6))
+def test_a_short_outline_is_retried_then_used_rather_than_failing(monkeypatch):
+    api, completions = make_api(monkeypatch, outline_reply=outline(8))
 
     response = api.post("/tools/presentation/generate", json={"topic": "x", "slideCount": 10})
 
-    assert response.status_code == 502
+    assert response.status_code == 200
+    layouts = [s["layout"] for s in response.json()["slides"]]
+    assert len(layouts) == 8 and layouts[0] == "title" and layouts[-1] == "summary"
     assert sum(c["messages"][0]["content"] == presentation.OUTLINE_PROMPT for c in completions.calls) == 2
+
+
+def test_an_outline_under_three_slides_still_fails(monkeypatch):
+    api, _ = make_api(monkeypatch, outline_reply=outline(2))
+
+    assert api.post("/tools/presentation/generate", json={"topic": "x", "slideCount": 10}).status_code == 502
+
+
+def test_a_failed_slide_with_an_empty_plan_focus_falls_back_to_its_title():
+    plan = {"title": "عرض", "subtitle": "", "slides": [{"layout": "bullets", "title": "شريحة", "focus": ""}]}
+
+    assert presentation._fallback(0, plan)["bullets"] == ["شريحة"]
 
 
 def test_only_the_broken_slides_are_asked_again(monkeypatch):
