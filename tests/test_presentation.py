@@ -528,3 +528,19 @@ def test_all_caps_text_at_every_limit_stays_inside_its_box():
     heading = deck.clean_text(caps, deck.MAX_HEADING_CHARS)
     heading_size = fit_size([heading], 5.5, 0.7, 20, 12, gap=0, bold=True)
     assert conservative_height(heading, 5.5, heading_size * 1.1, gap=0) <= 0.7 * 72
+
+
+def _logo_bytes(color):
+    from PIL import Image
+    buffer = io.BytesIO()
+    Image.new("RGBA", (200, 80), color).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def test_a_logo_that_blends_into_the_background_gets_a_contrasting_plate():
+    from pptx_render import _logo_plate, THEMES
+
+    dark_logo = _logo_bytes((20, 20, 20, 255))
+    assert _logo_plate(dark_logo, THEMES["dark"]["bg"]) == "FFFFFF"
+    assert _logo_plate(dark_logo, THEMES["classic"]["bg"]) is None
+    assert _logo_plate(_logo_bytes((0, 0, 0, 0)), THEMES["dark"]["bg"]) is None

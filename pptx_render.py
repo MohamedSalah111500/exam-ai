@@ -21,6 +21,8 @@ SLIDE_H = 7.5
 MARGIN = 0.7
 FONT = "Arial"
 DEFAULT_ACCENT = "556EE6"
+LOGO_MIN_CONTRAST = 2.5
+LOGO_PLATE_PAD = 0.12
 MAX_LOGO_PIXELS = 40_000_000
 
 THEMES = {
@@ -116,6 +118,19 @@ def _logo_png(data: Optional[bytes]) -> Optional[bytes]:
         return None
 
 
+def _logo_plate(png: Optional[bytes], background: str) -> Optional[str]:
+    if not png:
+        return None
+    with Image.open(io.BytesIO(png)) as image:
+        pixels = [p for p in image.convert("RGBA").resize((64, 64)).getdata() if p[3] > 128]
+    if not pixels:
+        return None
+    tone = "".join(f"{sum(p[i] for p in pixels) // len(pixels):02X}" for i in range(3))
+    if _contrast(tone, background) >= LOGO_MIN_CONTRAST:
+        return None
+    return max(("FFFFFF", "111827"), key=lambda plate: _contrast(tone, plate))
+
+
 class Deck:
     def __init__(self, deck: Dict[str, Any], theme: str, brand_name: str, brand_color: Optional[str], logo: Optional[bytes]):
         self.deck = deck
@@ -128,6 +143,7 @@ class Deck:
         self.accent_text = _readable(self.accent, [self.theme["bg"], self.theme["surface"], self.soft], 4.5)
         self.brand_name = (brand_name or "").strip()[:60]
         self.logo = _logo_png(logo)
+        self.logo_plate = _logo_plate(self.logo, self.theme["bg"])
         self.prs = Presentation()
         self.prs.slide_width = Inches(SLIDE_W)
         self.prs.slide_height = Inches(SLIDE_H)
@@ -261,6 +277,16 @@ class Deck:
             picture.height = int(picture.height * ratio)
         if self.rtl:
             picture.left = Inches(SLIDE_W) - Inches(left) - picture.width
+        if self.logo_plate:
+            pad = Inches(LOGO_PLATE_PAD)
+            plate = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, picture.left - pad, picture.top - pad,
+                                           picture.width + 2 * pad, picture.height + 2 * pad)
+            plate.fill.solid()
+            plate.fill.fore_color.rgb = RGBColor.from_string(self.logo_plate)
+            plate.line.fill.background()
+            plate.shadow.inherit = False
+            slide.shapes._spTree.remove(plate._element)
+            picture._element.addprevious(plate._element)
 
     def _title(self, slide, data):
         title = data.get("title") or self.deck["title"]
