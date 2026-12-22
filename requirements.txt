@@ -11,5 +11,3 @@ pymupdf
 python-docx
 openpyxl
 python-pptx
-lxml
-Pillow
